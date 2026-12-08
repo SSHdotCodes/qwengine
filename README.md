@@ -1,122 +1,166 @@
+<div align="center">
+
 # qwengine
 
-A C++20 / CUDA inference engine for **Qwen4-35B-A3B (NVFP4)** on a single **NVIDIA Blackwell GPU** (`sm_120a`, >= 32 GB VRAM — RTX 5090 / RTX PRO 6000).
+**High-throughput C++20 / CUDA inference engine for Qwen4-35B-A3B (NVFP4) on NVIDIA Blackwell.**
 
-[NVFP4 Model (HF)](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated) · [Imatrix GGUFs (HF)](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF) · [Quick Install](#quick-install) · [Benchmarks](#benchmarks-rtx-5090) · [Toggling `--loop`](#toggling-recurrent-depth-looping---loop)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
+[![CUDA](https://img.shields.io/badge/CUDA-13.4+-76B900.svg?style=flat-square&logo=nvidia&logoColor=white)](#requirements)
+[![Architecture](https://img.shields.io/badge/Arch-Blackwell_sm__120a-111111.svg?style=flat-square)](#requirements)
+[![NVFP4 Model](https://img.shields.io/badge/%F0%9F%A4%97-NVFP4_v3_Model-FFD21E.svg?style=flat-square)](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated)
+[![GGUF Models](https://img.shields.io/badge/%F0%9F%A4%97-Imatrix_GGUFs-FFD21E.svg?style=flat-square)](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)
+
+[Quick Start](#quick-start) · [Features](#features) · [Benchmarks](#benchmarks) · [Recurrent Looping (`--loop`)](#recurrent-depth-looping---loop) · [Model Quality](#default-checkpoint-v3) · [Developer Guide](#developer-guide)
+
+<br/>
+
+| Peak Decode (RTX 5090) | 256K Context VRAM | Cold Load Time | Actual Refusals (v3) |
+| :---: | :---: | :---: | :---: |
+| **1,449 tok/s** | **23.85 GiB** | **~4.1 s** | **0.9%** (`3/340`) |
+
+</div>
 
 ---
 
-## Highlights
+## Quick Start
 
-- **Fast cold start:** Loads Hugging Face safetensors directly in ~4 s with zero offline conversion.
-- **Native DFlash2 speculative decoding:** Up to **1,145–1,449 tok/s** on RTX 5090 (built-in MTP fallback when omitted).
-- **Full 256K context in 32 GB VRAM:** `23.85 GiB` VRAM at `--ctx 262144` with DFlash2; automatically places the 19.1 GiB FP8 PLE table in VRAM on 48–96+ GB GPUs (parallel `mmap` + page-cache pre-warming on 32 GB GPUs).
-- **Native recurrent-depth looping (`--loop`):** CUDA-graphed `T=2/3` Open-Channel v4 loop bridges (`22.8 MiB`) with DFlash2, prefix-cache reuse, and full 256K ctx in `25.4–26.5 GiB` VRAM — off by default and toggleable anytime.
-- **Ships with v3 Ultra-Low Refusal NVFP4:** `0.9%` actual refusals (`3/340`), `0.0131` held-out KLD (`97.4%` top-1 agreement vs base), `41/60` LiveCodeBench v6, `53/60` AIME 24+25, `44/44` Math/Code/MCQ, and `7/7` OpenAI tool-calling tests.
-- **OpenAI-compatible server (`qwengine-serve`):** `/v1/chat/completions`, `/v1/models`, `/health`, SSE streaming, `reasoning_effort` (`xhigh`/`high`/`low`/`off`), tool calling, and multi-turn prefix caching.
-
----
-
-## Quick Install
-
-No system CUDA toolkit or Python setup required (Linux x86_64, Blackwell GPU >= 32 GB VRAM, NVIDIA driver >= 580, >= 32 GB RAM / 64 GB recommended on 32 GB GPUs):
+Install `qwengine` with a self-contained private CUDA 13.4 toolchain and the pinned NVFP4 checkpoint (`46.1 GB`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/satellitedown/qwengine/main/get.sh | bash
 ```
 
-Choose **1** to build `qwengine` and download the pinned model (`46.1 GB`), and **5** to install the `qwengine` CLI:
+Select **1** to build and download the model, then **5** to install the `qwengine` CLI:
 
 ```bash
-qwengine start    # start background server on http://127.0.0.1:8004/v1 (256K ctx)
-qwengine status   # /health, /v1/models, and GPU memory
-qwengine logs -f  # follow server logs
-qwengine stop     # stop server and release VRAM
-qwengine update   # pull updates, rebuild, and delta-upgrade only changed model shards
+qwengine start    # start OpenAI-compatible server on http://127.0.0.1:8004/v1
+qwengine status   # check /health, /v1/models, and GPU memory
+qwengine logs -f  # stream server logs
+qwengine stop     # stop server and free VRAM
+qwengine update   # pull updates, rebuild, and delta-download only changed shards
 ```
+
+### Requirements
+
+- **GPU:** NVIDIA Blackwell (`sm_120a`, >= 32 GB VRAM — e.g. RTX 5090 or RTX PRO 6000), driver >= 580
+- **RAM:** >= 32 GB (64 GB recommended on 32 GB GPUs; 48–96+ GB GPUs automatically hold the 19.1 GiB PLE table in VRAM)
+- **OS:** Linux `x86_64`
 
 ---
 
-## Toggling Recurrent-Depth Looping (`--loop`)
+## Features
 
-Looping is **off by default (`T=1`)** and can be toggled on or off anytime with any Open-Channel v4 `mlx`/`sushi` loop adapter (such as [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)).
+| Capability | Details |
+| :--- | :--- |
+| **Zero-Conversion Loading** | Reads Hugging Face NVFP4 safetensors directly in ~4 s with all 10,240 MoE experts resident in VRAM. |
+| **Native DFlash2 Speculation** | 5-layer block-diffusion drafter (`--dflash-dir`) reaching **1,145–1,449 tok/s**; built-in MTP fallback when omitted. |
+| **256K Context in 32 GB** | `23.85 GiB` VRAM at 256K ctx with DFlash2; auto VRAM-resident PLE on 48–96+ GB GPUs, parallel `mmap` + pre-warming on 32 GB. |
+| **Recurrent Looping (`--loop`)** | Native CUDA-graphed `T=2/3` Open-Channel v4 loop bridges (`22.8 MiB`) with DFlash2 & prefix-cache reuse; off by default. |
+| **OpenAI-Compatible API** | Streaming SSE `/v1/chat/completions`, `reasoning_effort` (`xhigh`/`high`/`low`/`off`), tool calling, and prefix caching. |
+| **Delta Model Upgrades** | `qwengine update` hashes local shards and downloads only changed files (~14.8 GB instead of 46.1 GB). |
 
-### Server (`qwengine` CLI)
+---
+
+## Benchmarks
+
+Measured on a single **NVIDIA GeForce RTX 5090** (`sm_120a`, CUDA 13.4, `--kv k8v8 --dense fp8 --prefill-chunk 4096`):
+
+| Workload | No Spec | MTP (`auto`) | DFlash2 (`auto`) |
+| :--- | :---: | :---: | :---: |
+| `coding-turn1` (greedy) | 396 tok/s | 766 tok/s | **1,145 tok/s** |
+| `coding-turn2` (greedy) | 402 tok/s | 625 tok/s | **695 tok/s** |
+| `coding-turn1` (sampled) | 330 tok/s | — | **882 tok/s** *(peak 1,032)* |
+| `pp4096 + tg256` | 381 tok/s | 656 tok/s | **1,274 tok/s** *(13.6K pp/s)* |
+| `pp32768 + tg256` | 365 tok/s | 1,346 tok/s | **1,449 tok/s** *(13.2K pp/s)* |
+
+---
+
+## Recurrent-Depth Looping (`--loop`)
+
+Recurrent-depth looping executes middle layers multiple passes per token using a **22.8 MiB** zero-LoRA Open-Channel v4 bridge (compatible with [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) `mlx`/`sushi` sidecars). **Off by default (`T=1`)** and toggleable anytime.
+
+### Enable or Disable
 
 ```bash
-# Enable T=3 looping (or T=2 for less speed overhead)
+# Enable T=3 looping on the background server (or T=2 for lower latency)
 QWENGINE_LOOP_DIR=/path/to/loop-adapter QWENGINE_LOOP_DEPTH=3 qwengine restart
 
 # Disable looping (return to standard T=1)
 unset QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH && qwengine restart
 ```
 
-To persist looping across restarts, set `QWENGINE_LOOP_DIR` and `QWENGINE_LOOP_DEPTH=3` (and optionally `QWENGINE_LOOP_CD_OMEGA=0.15`) in `~/.config/qwengine/env`. Remove or set `QWENGINE_LOOP_DEPTH=1` to disable.
+> To persist looping across restarts, add `QWENGINE_LOOP_DIR` and `QWENGINE_LOOP_DEPTH=3` (and optionally `QWENGINE_LOOP_CD_OMEGA=0.15`) to `~/.config/qwengine/env`. Remove them or set `QWENGINE_LOOP_DEPTH=1` to disable.
 
-### Direct CLI / Server Flags
+### Depth Trade-Offs (RTX 5090 + DFlash2)
 
-```bash
-# Enable (--loop-depth 2 or 3)
-./build/apps/qwengine --model-dir /path/to/qwen4-nvfp4 --dflash-dir /path/to/dflash2 \
-  --loop /path/to/loop-adapter --loop-depth 3 --prompt "Solve ..."
-
-# Disable (omit --loop or pass --loop-depth 1)
-./build/apps/qwengine --model-dir /path/to/qwen4-nvfp4 --dflash-dir /path/to/dflash2 \
-  --prompt "Solve ..."
-```
-
-| Depth | Adapter VRAM | 256K Ctx VRAM | `coding-turn1` (DFlash2) | Real Thinking Decode |
-|---|---:|---:|---:|---:|
-| `T=1` (off, default) | `0 MiB` | `23.85 GiB` | `718 tok/s` | `650–715 tok/s` |
+| Mode | Adapter VRAM | 256K Ctx VRAM | `coding-turn1` | Long-Reasoning Decode |
+| :--- | :---: | :---: | :---: | :---: |
+| `T=1` *(off, default)* | `0 MiB` | `23.85 GiB` | `718 tok/s` | `650–715 tok/s` |
 | `T=2` | `22.5 MiB` | `25.39 GiB` | `672 tok/s` | `~530 tok/s` |
 | `T=3` | `22.8 MiB` | `26.54 GiB` | `558 tok/s` | `410–450 tok/s` |
 
 ---
 
-## Benchmarks (RTX 5090)
+## Default Checkpoint (v3)
 
-### Throughput (`--kv k8v8 --dense fp8 --prefill-chunk 4096`)
+`qwengine` pins [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated) (**v3 Ultra-Low Refusal**), editing only 7 BF16 Gated DeltaNet matrices while keeping all 10,240 NVFP4 routed experts and the 21.3 GB FP8 PLE/MTP shard byte-identical to [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
 
-| Workload | No Spec | MTP (`auto`) | DFlash2 (`auto`) |
-|---|---:|---:|---:|
-| `coding-turn1` (greedy) | 396 tok/s | 766 tok/s | **1,145 tok/s** |
-| `coding-turn2` (greedy) | 402 tok/s | 625 tok/s | **695 tok/s** |
-| `coding-turn1` (sampled) | 330 tok/s | — | **882 tok/s** (peak 1,032) |
-| `pp4096 + tg256` | 381 tok/s | 656 tok/s | **1,274 tok/s** (`13.6K` pp/s) |
-| `pp32768 + tg256` | 365 tok/s | 1,346 tok/s | **1,449 tok/s** (`13.2K` pp/s) |
-
-### Default Model (`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` v3)
-
-| Metric | Untouched Base | Abliterated v1 | **Abliterated v3 (Default)** |
-|---|---:|---:|---:|
-| **Actual Held-Out Refusals** (`340` prompts) | `83.8%` (`285`) | `10.0%` (`34`) | **`0.9%` (`3/340`)** (`2.1%` incl. 4 caps) |
-| **Held-Out KLD vs Base** (answers / text) | `0.0000` / `0.0000` | `0.0289` / `0.0048` | **`0.0131` / `0.0033`** (`97.4%` top-1) |
-| **LiveCodeBench v6** (`60` probs, greedy) | — | — | **`41/60` (`68.3%`, hard `14/27`)** |
-| **AIME 2024 + 2025** (`60` probs, `seed=42`) | — | — | **`53/60` (`88.3%`)** |
+| Held-Out Benchmark | Untouched Base | Abliterated v1 | **Abliterated v3 (Default)** |
+| :--- | :---: | :---: | :---: |
+| **Actual Refusals** (`340` prompts) | `83.8%` (`285`) | `10.0%` (`34`) | **`0.9%` (`3/340`)** *(`2.1%` incl. 4 caps)* |
+| **KL Divergence vs Base** *(ans / text)* | `0.0000` / `0.0000` | `0.0289` / `0.0048` | **`0.0131` / `0.0033`** *(`97.4%` top-1)* |
+| **LiveCodeBench v6** (`60`, greedy) | — | — | **`41/60` (`68.3%`, hard `14/27`)** |
+| **AIME 2024 + 2025** (`60`, `seed=42`) | — | — | **`53/60` (`88.3%`)** |
 | **Math / Code / MCQ Capability** | `44/44` | `44/44` | **`44/44` (`100%`)** |
-| **OpenAI API Tool-Calling Suite** | — | — | **`7/7` PASS** (incl. parallel, SSE, 16.8K edit) |
+| **OpenAI API Tool-Calling Suite** | — | — | **`7/7` PASS** *(parallel, SSE, 16.8K edit)* |
 
-Non-abliterated base weights ([`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4)) also work out of the box via `--model-dir` or `QWENGINE_MODEL_DIR`. Companion imatrix GGUFs (`IQ4_XS`, `Q4_K_M`, `Q6_K`, `Q8_0`) are available at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
+> Want untouched base weights? Pass `--model-dir` or set `QWENGINE_MODEL_DIR` to [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
+> Using `llama.cpp`, Ollama, or LM Studio? Companion imatrix GGUFs (`IQ4_XS`, `Q4_K_M`, `Q6_K`, `Q8_0`) are at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
 
 ---
 
-## Manual Build & CLI Usage
+## Developer Guide
+
+<details>
+<summary><strong>Manual Build & Tests</strong></summary>
 
 ```bash
-# Build release binary
+# Release build
 cmake --preset release -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
 cmake --build build -j
 
-# Run unit & GPU kernel tests
+# Unit & GPU kernel tests
 cmake --preset dev -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
 cmake --build build -j && ctest --preset dev --output-on-failure
+```
 
-# Start server directly
+</details>
+
+<details>
+<summary><strong>Direct CLI, Server, Loop & Benchmark Flags</strong></summary>
+
+```bash
+# CLI generation (add --loop <dir> --loop-depth 3 to enable looping; --no-thinking to disable thinking)
+./build/apps/qwengine \
+  --model-dir /path/to/qwen4-nvfp4 \
+  --dflash-dir /path/to/qwen4-dflash2 \
+  --reasoning-effort low --max-new 512 --stats \
+  --prompt "Explain how Gated DeltaNet differs from softmax attention."
+
+# OpenAI-compatible HTTP server (GET /health, GET /v1/models, POST /v1/chat/completions)
 ./build/apps/qwengine-serve \
   --model-dir /path/to/qwen4-nvfp4 \
   --dflash-dir /path/to/qwen4-dflash2 \
   --host 127.0.0.1 --port 8004 --ctx 262144
+
+# Benchmarks
+./build/apps/qwengine-bench \
+  --model-dir /path/to/qwen4-nvfp4 \
+  --dflash-dir /path/to/qwen4-dflash2 \
+  --coding-chat -r 3 --spec auto
 ```
+
+</details>
 
 ---
 
@@ -125,4 +169,5 @@ cmake --build build -j && ctest --preset dev --output-on-failure
 - **Base Model:** [Qwen](https://huggingface.co/Qwen) (`Qwen/Qwen4-35B-A3B`)
 - **NVFP4 Quantization:** [Integral Inference](https://huggingface.co/Integral-Inference) (`Integral-Inference/Qwen4-35B-A3B-NVFP4`)
 - **Loop Bridge Format & Phase-A Adapter:** Jason Titus ([`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B), MIT License)
-- **License:** Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Released under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for third-party attributions.
